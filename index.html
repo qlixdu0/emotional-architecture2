@@ -1,0 +1,927 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Emotional Architecture — In-World Emotion Table &amp; Slime Blob</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #f5efe4;
+      color: #202c29;
+      font-family: "Helvetica Neue", Arial, sans-serif;
+      touch-action: none;
+    }
+    #canvas-container {
+      position: fixed;
+      inset: 0;
+      z-index: 1;
+    }
+    #vr-launcher {
+      position: fixed;
+      top: 14px;
+      right: 14px;
+      z-index: 10;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      background: rgba(255, 253, 247, 0.92);
+      border: 1px solid #202c29;
+      border-radius: 6px;
+      padding: 8px 11px;
+      box-shadow: 0 4px 14px rgba(32, 44, 41, 0.08);
+    }
+    #vr-launcher button {
+      padding: 7px 12px;
+      border: 1px solid #202c29;
+      background: #e7785b;
+      color: #fffdf7;
+      font: 700 12px Arial, sans-serif;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    #vr-launcher button:hover {
+      background: #202c29;
+    }
+    #desktop-hint {
+      position: fixed;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 10;
+      background: rgba(255, 253, 247, 0.92);
+      border: 1px solid #202c29;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font-size: 11.5px;
+      color: #202c29;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="canvas-container"></div>
+
+  <div id="vr-launcher">
+    <button id="vrBtn">Enter Quest 3 VR</button>
+  </div>
+
+  <div id="desktop-hint">
+    <strong>Click &amp; Drag</strong> the 3D Emotion Table sliders or <strong>Stretch the Slime Blob</strong> · <strong>Scroll</strong> = Zoom · <strong>Quest 3</strong> = Point &amp; Pull Trigger on Table or Blob
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script>
+    if (!window.THREE) {
+      const fb = document.createElement('script');
+      fb.src = 'https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js';
+      document.head.appendChild(fb);
+    }
+  </script>
+  <script>
+    window.addEventListener('DOMContentLoaded', function startApp() {
+      if (!window.THREE) {
+        setTimeout(startApp, 100);
+        return;
+      }
+
+      const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+      const lerp = (a, b, t) => a + (b - a) * t;
+
+      const container = document.getElementById('canvas-container');
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0xf5efe4);
+      scene.fog = new THREE.FogExp2(0xf5efe4, 0.015);
+
+      const camera = new THREE.PerspectiveCamera(55, Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight), 0.1, 160);
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.xr.enabled = true;
+      container.appendChild(renderer.domElement);
+
+      const xrRig = new THREE.Group();
+      xrRig.position.set(0, 0, 12.2);
+      scene.add(xrRig);
+      camera.position.set(0, 2.2, 0);
+      camera.lookAt(0, 2.3, -12.2);
+      xrRig.add(camera);
+
+      // Lighting
+      const hemi = new THREE.HemisphereLight(0xfffdf7, 0xc8beb0, 1.0);
+      scene.add(hemi);
+
+      const dirLight = new THREE.DirectionalLight(0xfff8ee, 1.1);
+      dirLight.position.set(9, 16, 11);
+      dirLight.castShadow = true;
+      dirLight.shadow.mapSize.set(1024, 1024);
+      scene.add(dirLight);
+
+      const rimLight = new THREE.PointLight(0xff9d7e, 0.75, 35);
+      rimLight.position.set(-8, 6, 7);
+      scene.add(rimLight);
+
+      // Floor & Grid
+      const grid = new THREE.GridHelper(46, 46, 0x8b9590, 0xd8cfc2);
+      scene.add(grid);
+
+      const floor = new THREE.Mesh(
+        new THREE.CircleGeometry(22, 64),
+        new THREE.MeshStandardMaterial({ color: 0xede4d5, roughness: 0.85 })
+      );
+      floor.rotation.x = -Math.PI / 2;
+      floor.position.y = -0.01;
+      floor.receiveShadow = true;
+      scene.add(floor);
+
+      // ================= EMOTION STATE & SLIME BLOB =================
+      const emotionStates = [
+        { name: '0 · Tension', short: 'Tension', color: 0x3b4d59 },
+        { name: '1 · Calm', short: 'Calm', color: 0x6f9e8d },
+        { name: '2 · Curiosity', short: 'Curiosity', color: 0xd9a441 },
+        { name: '3 · Joy', short: 'Joy', color: 0xe7785b },
+        { name: '4 · Euphoria', short: 'Euphoria', color: 0xd95b43 }
+      ];
+
+      // Table parameters driven directly by the 3D in-world table
+      const tableState = {
+        mode: 8,            // 8 = Emotion Blob, 9 = Joy Pavilion
+        emotion: 1.0,       // 0..4 (primary emotion slider)
+        valence: 0.55,      // 0..1 (calm/pleasant vs tense)
+        arousal: 0.35,      // 0..1 (energy / surface ripple)
+        pullReach: 1.50,    // 0.8..2.5
+        oozeSpeed: 1.15     // 0.4..3.5
+      };
+
+      const geo = new THREE.IcosahedronGeometry(2.6, 5);
+      const posAttr = geo.attributes.position;
+      const vCount = posAttr.count;
+
+      const baseDirs = new Float32Array(vCount * 3);
+      for (let i = 0; i < vCount; i++) {
+        const vx = posAttr.getX(i), vy = posAttr.getY(i), vz = posAttr.getZ(i);
+        const len = Math.hypot(vx, vy, vz) || 1;
+        baseDirs[i * 3] = vx / len;
+        baseDirs[i * 3 + 1] = vy / len;
+        baseDirs[i * 3 + 2] = vz / len;
+      }
+
+      const blobMat = new THREE.MeshStandardMaterial({
+        color: 0x6f9e8d,
+        roughness: 0.26,
+        metalness: 0.04
+      });
+
+      const blobMesh = new THREE.Mesh(geo, blobMat);
+      blobMesh.position.set(1.85, 2.75, -0.5);
+      blobMesh.castShadow = true;
+      blobMesh.receiveShadow = true;
+      scene.add(blobMesh);
+
+      const slimeOffset = new Float32Array(vCount * 3);
+      const basePosCache = new Float32Array(vCount * 3);
+
+      // ================= IN-WORLD 3D EMOTION INPUT TABLE =================
+      // Positioned in 3D space beside the blob so it works inside Quest 3 VR without screen HUDs
+      const tableGroup = new THREE.Group();
+      tableGroup.position.set(-3.1, 2.25, 2.4);
+      tableGroup.rotation.y = 0.42;
+      scene.add(tableGroup);
+
+      // Pedestal stand
+      const standMat = new THREE.MeshStandardMaterial({ color: 0x202c29, roughness: 0.6 });
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.09, 2.25, 16), standMat);
+      post.position.set(0, -1.125, -0.05);
+      post.castShadow = true;
+      tableGroup.add(post);
+
+      const basePlate = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.62, 0.06, 24), standMat);
+      basePlate.position.set(0, -2.22, -0.05);
+      basePlate.receiveShadow = true;
+      tableGroup.add(basePlate);
+
+      // Board frame
+      const boardW = 3.2;
+      const boardH = 2.55;
+      const frameMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(boardW + 0.12, boardH + 0.12, 0.08),
+        standMat
+      );
+      frameMesh.position.z = -0.045;
+      frameMesh.castShadow = true;
+      tableGroup.add(frameMesh);
+
+      // High-res Canvas Texture for crisp tabular rows, labels, and live values
+      const uiCanvas = document.createElement('canvas');
+      uiCanvas.width = 1024;
+      uiCanvas.height = 816;
+      const ctx = uiCanvas.getContext('2d');
+      const uiTex = new THREE.CanvasTexture(uiCanvas);
+      uiTex.anisotropy = 4;
+
+      const boardScreen = new THREE.Mesh(
+        new THREE.PlaneGeometry(boardW, boardH),
+        new THREE.MeshBasicMaterial({ map: uiTex })
+      );
+      boardScreen.position.z = 0.002;
+      tableGroup.add(boardScreen);
+
+      // Interactive zones on the 3D table (normalized UV coordinates: u in [0,1], v in [0,1] from top)
+      // Track X in board local coords: u from 0.36 to 0.82
+      const TRACK_U0 = 0.36;
+      const TRACK_U1 = 0.82;
+
+      const sliderDefs = [
+        {
+          key: 'emotion',
+          label: 'Emotion State',
+          sub: 'Tension → Euphoria',
+          vCenter: 0.31,
+          min: 0,
+          max: 4,
+          format: (v) => emotionStates[Math.round(clamp(v, 0, 4))].name
+        },
+        {
+          key: 'valence',
+          label: 'Valence',
+          sub: 'Heavy ↔ Uplifted',
+          vCenter: 0.44,
+          min: 0,
+          max: 1,
+          format: (v) => Math.round(v * 100) + '%'
+        },
+        {
+          key: 'arousal',
+          label: 'Arousal',
+          sub: 'Still ↔ Rippling',
+          vCenter: 0.57,
+          min: 0,
+          max: 1,
+          format: (v) => Math.round(v * 100) + '%'
+        },
+        {
+          key: 'pullReach',
+          label: 'Pull Reach',
+          sub: 'Slime Stretch Radius',
+          vCenter: 0.70,
+          min: 0.8,
+          max: 2.5,
+          format: (v) => v.toFixed(2) + 'x'
+        },
+        {
+          key: 'oozeSpeed',
+          label: 'Ooze Speed',
+          sub: 'Elastic Return Rate',
+          vCenter: 0.83,
+          min: 0.4,
+          max: 3.5,
+          format: (v) => v.toFixed(2)
+        }
+      ];
+
+      // Physical 3D knobs + track bars for tactile VR depth
+      const knobMeshes = {};
+      const trackX0 = (TRACK_U0 - 0.5) * boardW;
+      const trackX1 = (TRACK_U1 - 0.5) * boardW;
+
+      sliderDefs.forEach((s) => {
+        const yLocal = (0.5 - s.vCenter) * boardH;
+        const knob = new THREE.Mesh(
+          new THREE.SphereGeometry(0.068, 20, 20),
+          new THREE.MeshStandardMaterial({ color: 0xe7785b, roughness: 0.25, metalness: 0.1 })
+        );
+        knob.position.set(trackX0, yLocal, 0.045);
+        tableGroup.add(knob);
+        knobMeshes[s.key] = knob;
+      });
+
+      function updateKnobsAndColor() {
+        const idx = Math.round(clamp(tableState.emotion, 0, 4));
+        if (tableState.mode === 8) {
+          blobMat.color.setHex(emotionStates[idx].color);
+        } else {
+          blobMat.color.setHex(0xe7785b);
+        }
+
+        sliderDefs.forEach((s) => {
+          const norm = clamp((tableState[s.key] - s.min) / (s.max - s.min), 0, 1);
+          knobMeshes[s.key].position.x = lerp(trackX0, trackX1, norm);
+        });
+      }
+
+      function redrawTableCanvas() {
+        const W = uiCanvas.width;
+        const H = uiCanvas.height;
+
+        // Paper background
+        ctx.fillStyle = '#fffdf7';
+        ctx.fillRect(0, 0, W, H);
+
+        // Outer table border
+        ctx.strokeStyle = '#202c29';
+        ctx.lineWidth = 6;
+        ctx.strokeRect(14, 14, W - 28, H - 28);
+
+        // Header bar
+        ctx.fillStyle = '#202c29';
+        ctx.fillRect(14, 14, W - 28, 74);
+
+        ctx.fillStyle = '#fffdf7';
+        ctx.font = '800 28px Helvetica, Arial, sans-serif';
+        ctx.fillText('EMOTION INPUT TABLE', 36, 60);
+
+        const idx = Math.round(clamp(tableState.emotion, 0, 4));
+        const activeState = emotionStates[idx];
+        ctx.fillStyle = '#' + activeState.color.toString(16).padStart(6, '0');
+        ctx.fillRect(W - 260, 26, 224, 50);
+        ctx.fillStyle = '#fffdf7';
+        ctx.font = '700 22px Helvetica, Arial, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(activeState.short.toUpperCase(), W - 148, 58);
+        ctx.textAlign = 'left';
+
+        // Quick Preset Pills Row (v: 0.12 .. 0.21)
+        const presets = [
+          { label: 'Tension', em: 0.0, val: 0.15, aro: 0.85 },
+          { label: 'Calm', em: 1.0, val: 0.55, aro: 0.25 },
+          { label: 'Curiosity', em: 2.0, val: 0.65, aro: 0.60 },
+          { label: 'Joy', em: 3.0, val: 0.90, aro: 0.70 },
+          { label: 'Euphoria', em: 4.0, val: 1.00, aro: 0.95 }
+        ];
+        const pillY = 104;
+        const pillH = 54;
+        const pillGap = 12;
+        const pillW = (W - 72 - pillGap * 4) / 5;
+
+        presets.forEach((p, i) => {
+          const px = 36 + i * (pillW + pillGap);
+          const isSel = Math.round(tableState.emotion) === i && tableState.mode === 8;
+          ctx.fillStyle = isSel ? '#e7785b' : '#f3ece0';
+          ctx.strokeStyle = '#202c29';
+          ctx.lineWidth = 2.5;
+          ctx.fillRect(px, pillY, pillW, pillH);
+          ctx.strokeRect(px, pillY, pillW, pillH);
+
+          ctx.fillStyle = isSel ? '#fffdf7' : '#202c29';
+          ctx.font = '700 20px Helvetica, Arial, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(p.label, px + pillW / 2, pillY + 34);
+          ctx.textAlign = 'left';
+        });
+
+        // Table Column Headers
+        const headerY = 188;
+        ctx.fillStyle = '#ede4d5';
+        ctx.fillRect(36, headerY - 24, W - 72, 34);
+        ctx.strokeStyle = '#202c29';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(36, headerY - 24, W - 72, 34);
+
+        ctx.fillStyle = '#202c29';
+        ctx.font = '800 17px Helvetica, Arial, sans-serif';
+        ctx.fillText('PARAMETER', 50, headerY - 1);
+        ctx.fillText('SLIDER INPUT (DRAG)', W * TRACK_U0, headerY - 1);
+        ctx.fillText('VALUE', W * 0.845, headerY - 1);
+
+        // Table Rows
+        const rowH = 104;
+        sliderDefs.forEach((s, rIdx) => {
+          const cy = s.vCenter * H;
+          const topY = cy - rowH / 2;
+
+          ctx.fillStyle = rIdx % 2 === 0 ? '#fffdf7' : '#faf5eb';
+          ctx.fillRect(36, topY, W - 72, rowH);
+          ctx.strokeStyle = '#c8beb0';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(36, topY, W - 72, rowH);
+
+          // Vertical cell dividers
+          ctx.beginPath();
+          ctx.moveTo(W * 0.33, topY);
+          ctx.lineTo(W * 0.33, topY + rowH);
+          ctx.moveTo(W * 0.835, topY);
+          ctx.lineTo(W * 0.835, topY + rowH);
+          ctx.stroke();
+
+          // Parameter Label & Subtitle
+          ctx.fillStyle = '#202c29';
+          ctx.font = '800 23px Helvetica, Arial, sans-serif';
+          ctx.fillText(s.label, 50, cy - 4);
+          ctx.fillStyle = '#5a6965';
+          ctx.font = '500 16px Helvetica, Arial, sans-serif';
+          ctx.fillText(s.sub, 50, cy + 22);
+
+          // Slider Track
+          const tx0 = W * TRACK_U0;
+          const tx1 = W * TRACK_U1;
+          const norm = clamp((tableState[s.key] - s.min) / (s.max - s.min), 0, 1);
+          const fillX = lerp(tx0, tx1, norm);
+
+          ctx.fillStyle = '#e0d6c6';
+          ctx.fillRect(tx0, cy - 8, tx1 - tx0, 16);
+
+          ctx.fillStyle = '#e7785b';
+          ctx.fillRect(tx0, cy - 8, fillX - tx0, 16);
+
+          ctx.strokeStyle = '#202c29';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(tx0, cy - 8, tx1 - tx0, 16);
+
+          // Step ticks for Emotion row
+          if (s.key === 'emotion') {
+            for (let t = 0; t <= 4; t++) {
+              const tickX = lerp(tx0, tx1, t / 4);
+              ctx.beginPath();
+              ctx.moveTo(tickX, cy + 14);
+              ctx.lineTo(tickX, cy + 23);
+              ctx.stroke();
+            }
+          }
+
+          // Value Cell
+          ctx.fillStyle = '#202c29';
+          ctx.font = '800 20px Helvetica, Arial, sans-serif';
+          ctx.fillText(s.format(tableState[s.key]), W * 0.848, cy + 7);
+        });
+
+        // Bottom Action Row inside the Table (Mode Switch + Reset)
+        const botY = 736;
+        const botH = 52;
+        const btns = [
+          { label: 'Slide 8: Emotion Blob', active: tableState.mode === 8, x: 36, w: 330 },
+          { label: 'Slide 9: Joy Pavilion', active: tableState.mode === 9, x: 382, w: 330 },
+          { label: 'Reset Table & Slime', active: false, x: 728, w: 260 }
+        ];
+
+        btns.forEach((b) => {
+          ctx.fillStyle = b.active ? '#e7785b' : '#f3ece0';
+          ctx.strokeStyle = '#202c29';
+          ctx.lineWidth = 2.5;
+          ctx.fillRect(b.x, botY, b.w, botH);
+          ctx.strokeRect(b.x, botY, b.w, botH);
+
+          ctx.fillStyle = b.active ? '#fffdf7' : '#202c29';
+          ctx.font = '700 20px Helvetica, Arial, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(b.label, b.x + b.w / 2, botY + 33);
+          ctx.textAlign = 'left';
+        });
+
+        uiTex.needsUpdate = true;
+        updateKnobsAndColor();
+      }
+
+      redrawTableCanvas();
+
+      // Handle interaction against the 3D Table (works identically for Mouse & Quest 3 VR Raycast)
+      function interactWithTableUV(uv, isInitialClick) {
+        const u = uv.x;
+        const v = 1 - uv.y; // v=0 at top, v=1 at bottom
+
+        // 1. Check Preset Pills Row (top of table)
+        if (isInitialClick && v >= 0.12 && v <= 0.20) {
+          const presets = [
+            { em: 0.0, val: 0.15, aro: 0.85 },
+            { em: 1.0, val: 0.55, aro: 0.25 },
+            { em: 2.0, val: 0.65, aro: 0.60 },
+            { em: 3.0, val: 0.90, aro: 0.70 },
+            { em: 4.0, val: 1.00, aro: 0.95 }
+          ];
+          const relU = (u - 0.035) / 0.93;
+          const idx = Math.floor(relU * 5);
+          if (idx >= 0 && idx < 5) {
+            tableState.mode = 8;
+            tableState.emotion = presets[idx].em;
+            tableState.valence = presets[idx].val;
+            tableState.arousal = presets[idx].aro;
+            redrawTableCanvas();
+            return 'button';
+          }
+        }
+
+        // 2. Check Bottom Action Buttons
+        if (isInitialClick && v >= 0.89 && v <= 0.97) {
+          if (u >= 0.035 && u <= 0.36) {
+            tableState.mode = 8;
+            redrawTableCanvas();
+            return 'button';
+          } else if (u >= 0.37 && u <= 0.70) {
+            tableState.mode = 9;
+            redrawTableCanvas();
+            return 'button';
+          } else if (u >= 0.71 && u <= 0.965) {
+            slimeOffset.fill(0);
+            tableState.mode = 8;
+            tableState.emotion = 1.0;
+            tableState.valence = 0.55;
+            tableState.arousal = 0.35;
+            tableState.pullReach = 1.50;
+            tableState.oozeSpeed = 1.15;
+            redrawTableCanvas();
+            return 'button';
+          }
+        }
+
+        // 3. Check Slider Rows
+        if (u >= TRACK_U0 - 0.04 && u <= TRACK_U1 + 0.04) {
+          for (const s of sliderDefs) {
+            if (Math.abs(v - s.vCenter) <= 0.062) {
+              const t = clamp((u - TRACK_U0) / (TRACK_U1 - TRACK_U0), 0, 1);
+              tableState[s.key] = lerp(s.min, s.max, t);
+              if (s.key === 'emotion') tableState.mode = 8;
+              redrawTableCanvas();
+              return s.key;
+            }
+          }
+        }
+        return null;
+      }
+
+      function updateSliderByKey(key, uv) {
+        const s = sliderDefs.find((item) => item.key === key);
+        if (!s) return;
+        const t = clamp((uv.x - TRACK_U0) / (TRACK_U1 - TRACK_U0), 0, 1);
+        tableState[s.key] = lerp(s.min, s.max, t);
+        if (s.key === 'emotion') tableState.mode = 8;
+        redrawTableCanvas();
+      }
+
+      // ================= SLIME BLOB MORPH & STRETCH =================
+      function computeBaseVertex(i, t, out) {
+        const nx = baseDirs[i * 3], ny = baseDirs[i * 3 + 1], nz = baseDirs[i * 3 + 2];
+        const emotionVal = tableState.emotion;
+        const valFactor = (tableState.valence - 0.5) * 2; // -1..1
+        const aroFactor = tableState.arousal;               // 0..1
+
+        if (tableState.mode === 8) {
+          const breath = Math.sin(t * (1.2 + aroFactor * 2.2) + ny * 2.2) * (0.04 + aroFactor * 0.09);
+          const wave = Math.sin(nx * 3.4 + t * (0.8 + aroFactor * 1.6)) * Math.cos(nz * 3.4 - t * 0.7);
+          const spike = Math.sin(nx * 7) * Math.sin(ny * 7) * Math.sin(nz * 7);
+
+          const wTension = Math.max(0, 1 - Math.abs(emotionVal - 0));
+          const wCalm = Math.max(0, 1 - Math.abs(emotionVal - 1));
+          const wCuriosity = Math.max(0, 1 - Math.abs(emotionVal - 2));
+          const wJoy = Math.max(0, 1 - Math.abs(emotionVal - 3));
+          const wEuphoria = Math.max(0, 1 - Math.abs(emotionVal - 4));
+
+          let r = 2.24;
+          r += wTension * (-0.28 + spike * (0.25 + aroFactor * 0.25));
+          r += wCalm * (0.12 + breath);
+          r += wCuriosity * (0.24 + wave * (0.22 + aroFactor * 0.24) + nx * 0.28);
+          r += wJoy * (0.50 + Math.abs(Math.sin(nx * 2.8) * Math.sin(nz * 2.8)) * (0.28 + aroFactor * 0.22) + breath);
+          r += wEuphoria * (0.78 + ny * 0.55 + wave * (0.16 + aroFactor * 0.2));
+
+          const lift = 1 + valFactor * 0.14 * Math.max(0, ny + 0.3);
+          const ripple = wave * aroFactor * 0.16;
+
+          out.set(
+            nx * (r * lift + ripple),
+            ny * r * (1 + wEuphoria * 0.20 - wTension * 0.12 + valFactor * 0.12),
+            nz * (r * lift + ripple)
+          );
+        } else {
+          const quilt = Math.abs(Math.sin(nx * 4.2 + t * 0.45) * Math.sin(nz * 4.2 - t * 0.35));
+          const arch = Math.max(0, ny + 0.35) * (1 + valFactor * 0.18);
+          const r = 2.55 + quilt * (0.4 + aroFactor * 0.25) + Math.sin(t * 1.8 + ny * 2.5) * 0.07;
+          const yScale = ny < -0.25 ? 0.55 : 1.05;
+          out.set(nx * r * 1.15, ny * r * yScale + arch * 0.30, nz * r * 1.15);
+        }
+      }
+
+      const raycaster = new THREE.Raycaster();
+      const tempMat = new THREE.Matrix4();
+      const origin = new THREE.Vector3();
+      const dir = new THREE.Vector3();
+      const delta = new THREE.Vector3();
+      const localAnchor = new THREE.Vector3();
+      const localDelta = new THREE.Vector3();
+      const invQuat = new THREE.Quaternion();
+
+      function applyAnchoredSlimePull(worldBaseAnchor, worldMoveDelta) {
+        localAnchor.copy(worldBaseAnchor);
+        blobMesh.worldToLocal(localAnchor);
+        blobMesh.getWorldQuaternion(invQuat).invert();
+        localDelta.copy(worldMoveDelta).applyQuaternion(invQuat);
+
+        const sigma = 1.75 * Math.sqrt(tableState.pullReach);
+        const twoSigmaSq = 2 * sigma * sigma;
+        const maxDist = sigma * 3.0;
+        const maxStretch = 4.6 * tableState.pullReach;
+
+        for (let i = 0; i < vCount; i++) {
+          const idx = i * 3;
+          const dx = basePosCache[idx] - localAnchor.x;
+          const dy = basePosCache[idx + 1] - localAnchor.y;
+          const dz = basePosCache[idx + 2] - localAnchor.z;
+          const distSq = dx * dx + dy * dy + dz * dz;
+          if (distSq < maxDist * maxDist) {
+            const w = Math.exp(-distSq / twoSigmaSq) * 1.08;
+            let nxOff = slimeOffset[idx] + localDelta.x * w;
+            let nyOff = slimeOffset[idx + 1] + localDelta.y * w;
+            let nzOff = slimeOffset[idx + 2] + localDelta.z * w;
+            const mag = Math.hypot(nxOff, nyOff, nzOff);
+            if (mag > maxStretch) {
+              const s = maxStretch / mag;
+              nxOff *= s; nyOff *= s; nzOff *= s;
+            }
+            slimeOffset[idx] = nxOff;
+            slimeOffset[idx + 1] = nyOff;
+            slimeOffset[idx + 2] = nzOff;
+          }
+        }
+      }
+
+      // ================= DESKTOP POINTER INTERACTION =================
+      const pointerState = {
+        mode: null, // 'table' | 'blob'
+        activeSliderKey: null,
+        baseAnchorWorld: new THREE.Vector3(),
+        grabPlane: new THREE.Plane(),
+        lastCursorWorld: new THREE.Vector3()
+      };
+      const ndc = new THREE.Vector2();
+
+      function updateNDC(e) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      }
+
+      renderer.domElement.addEventListener('pointerdown', (e) => {
+        if (renderer.xr.isPresenting) return;
+        updateNDC(e);
+        raycaster.setFromCamera(ndc, camera);
+
+        // 1. Check 3D Emotion Table first
+        const hitTable = raycaster.intersectObject(boardScreen, false)[0];
+        if (hitTable && hitTable.uv) {
+          const res = interactWithTableUV(hitTable.uv, true);
+          if (res && res !== 'button') {
+            pointerState.mode = 'table';
+            pointerState.activeSliderKey = res;
+          }
+          return;
+        }
+
+        // 2. Check Slime Blob
+        const hitBlob = raycaster.intersectObject(blobMesh, false)[0];
+        if (hitBlob) {
+          pointerState.mode = 'blob';
+          pointerState.lastCursorWorld.copy(hitBlob.point);
+          const faceIdx = hitBlob.face ? hitBlob.face.a : 0;
+          pointerState.baseAnchorWorld.set(
+            basePosCache[faceIdx * 3],
+            basePosCache[faceIdx * 3 + 1],
+            basePosCache[faceIdx * 3 + 2]
+          );
+          blobMesh.localToWorld(pointerState.baseAnchorWorld);
+          const camDir = new THREE.Vector3();
+          camera.getWorldDirection(camDir);
+          pointerState.grabPlane.setFromNormalAndCoplanarPoint(camDir.negate(), hitBlob.point);
+        }
+      });
+
+      window.addEventListener('pointermove', (e) => {
+        if (!pointerState.mode || renderer.xr.isPresenting) return;
+        updateNDC(e);
+        raycaster.setFromCamera(ndc, camera);
+
+        if (pointerState.mode === 'table' && pointerState.activeSliderKey) {
+          const hitTable = raycaster.intersectObject(boardScreen, false)[0];
+          if (hitTable && hitTable.uv) {
+            updateSliderByKey(pointerState.activeSliderKey, hitTable.uv);
+          }
+        } else if (pointerState.mode === 'blob') {
+          const pt = new THREE.Vector3();
+          if (raycaster.ray.intersectPlane(pointerState.grabPlane, pt)) {
+            delta.subVectors(pt, pointerState.lastCursorWorld);
+            pointerState.lastCursorWorld.copy(pt);
+            applyAnchoredSlimePull(pointerState.baseAnchorWorld, delta);
+          }
+        }
+      });
+
+      window.addEventListener('pointerup', () => {
+        pointerState.mode = null;
+        pointerState.activeSliderKey = null;
+      });
+
+      window.addEventListener('wheel', (e) => {
+        if (renderer.xr.isPresenting) return;
+        xrRig.position.z = clamp(xrRig.position.z + e.deltaY * 0.008, 5.5, 25);
+      }, { passive: true });
+
+      // ================= QUEST 3 CONTROLLERS & WEBXR =================
+      const controllers = [0, 1].map((idx) => {
+        const ctrl = renderer.xr.getController(idx);
+        const grip = renderer.xr.getControllerGrip(idx);
+
+        const rayGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(0, 0, -6)
+        ]);
+        const rayLine = new THREE.Line(
+          rayGeo,
+          new THREE.LineBasicMaterial({ color: 0xe7785b, transparent: true, opacity: 0.9 })
+        );
+        ctrl.add(rayLine);
+
+        const tip = new THREE.Mesh(
+          new THREE.SphereGeometry(0.032, 12, 12),
+          new THREE.MeshBasicMaterial({ color: 0x202c29 })
+        );
+        ctrl.add(tip);
+
+        xrRig.add(ctrl, grip);
+        return {
+          ctrl,
+          mode: null, // 'table' | 'blob'
+          activeSliderKey: null,
+          baseAnchorWorld: new THREE.Vector3(),
+          lastCtrlPos: new THREE.Vector3()
+        };
+      });
+
+      function startXRGrab(st) {
+        st.ctrl.updateMatrixWorld();
+        st.lastCtrlPos.setFromMatrixPosition(st.ctrl.matrixWorld);
+        tempMat.identity().extractRotation(st.ctrl.matrixWorld);
+        origin.copy(st.lastCtrlPos);
+        dir.set(0, 0, -1).applyMatrix4(tempMat).normalize();
+        raycaster.set(origin, dir);
+
+        // 1. Check 3D Emotion Table first
+        const hitTable = raycaster.intersectObject(boardScreen, false)[0];
+        if (hitTable && hitTable.uv) {
+          const res = interactWithTableUV(hitTable.uv, true);
+          if (res && res !== 'button') {
+            st.mode = 'table';
+            st.activeSliderKey = res;
+          }
+          return;
+        }
+
+        // 2. Otherwise grab/stretch Slime Blob
+        const hitBlob = raycaster.intersectObject(blobMesh, false)[0];
+        st.mode = 'blob';
+        if (hitBlob && hitBlob.face) {
+          const faceIdx = hitBlob.face.a;
+          st.baseAnchorWorld.set(
+            basePosCache[faceIdx * 3],
+            basePosCache[faceIdx * 3 + 1],
+            basePosCache[faceIdx * 3 + 2]
+          );
+          blobMesh.localToWorld(st.baseAnchorWorld);
+        } else {
+          st.baseAnchorWorld.copy(st.lastCtrlPos);
+        }
+      }
+
+      function endXRGrab(st) {
+        st.mode = null;
+        st.activeSliderKey = null;
+      }
+
+      controllers.forEach((st) => {
+        st.ctrl.addEventListener('selectstart', () => startXRGrab(st));
+        st.ctrl.addEventListener('selectend', () => endXRGrab(st));
+        st.ctrl.addEventListener('squeezestart', () => startXRGrab(st));
+        st.ctrl.addEventListener('squeezeend', () => endXRGrab(st));
+      });
+
+      const vrBtn = document.getElementById('vrBtn');
+      let currentSession = null;
+      if (navigator.xr) {
+        navigator.xr.isSessionSupported('immersive-vr').then((supported) => {
+          if (!supported) vrBtn.textContent = 'Quest 3 VR (Headset Not Connected)';
+        });
+      } else {
+        vrBtn.textContent = 'WebXR Unavailable';
+      }
+
+      vrBtn.addEventListener('click', async () => {
+        if (!navigator.xr) return;
+        if (!currentSession) {
+          try {
+            const session = await navigator.xr.requestSession('immersive-vr', {
+              optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
+            });
+            session.addEventListener('end', () => {
+              currentSession = null;
+              vrBtn.textContent = 'Enter Quest 3 VR';
+            });
+            await renderer.xr.setSession(session);
+            currentSession = session;
+            vrBtn.textContent = 'Exit Quest 3 VR';
+          } catch (err) {
+            alert('Unable to start Quest 3 VR session: ' + err.message);
+          }
+        } else {
+          await currentSession.end();
+        }
+      });
+
+      // ================= MAIN LOOP =================
+      let lastTime = performance.now();
+      const tmpVec = new THREE.Vector3();
+      const curCtrlPos = new THREE.Vector3();
+      const forward = new THREE.Vector3();
+      const right = new THREE.Vector3();
+
+      function animate(now) {
+        const dt = Math.min((now - lastTime) / 1000, 0.05);
+        lastTime = now;
+        const t = now * 0.001;
+
+        const session = renderer.xr.getSession();
+        if (session) {
+          camera.getWorldDirection(forward);
+          forward.y = 0;
+          if (forward.lengthSq() > 1e-6) forward.normalize();
+          right.crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
+
+          for (const src of session.inputSources) {
+            if (!src.gamepad) continue;
+            const axes = src.gamepad.axes || [];
+            const sx = axes[2] || 0;
+            const sy = axes[3] || 0;
+            const dead = 0.18;
+
+            if (src.handedness === 'left') {
+              if (Math.abs(sx) > dead) xrRig.position.addScaledVector(right, sx * 4.5 * dt);
+              if (Math.abs(sy) > dead) xrRig.position.addScaledVector(forward, -sy * 4.5 * dt);
+            } else if (src.handedness === 'right') {
+              if (Math.abs(sx) > dead) xrRig.rotation.y -= sx * 1.8 * dt;
+            }
+          }
+        }
+
+        // Update XR controller interactions (both 3D table sliders & slime pulling)
+        for (const st of controllers) {
+          if (!st.mode) continue;
+          st.ctrl.updateMatrixWorld();
+          curCtrlPos.setFromMatrixPosition(st.ctrl.matrixWorld);
+
+          if (st.mode === 'table' && st.activeSliderKey) {
+            tempMat.identity().extractRotation(st.ctrl.matrixWorld);
+            dir.set(0, 0, -1).applyMatrix4(tempMat).normalize();
+            raycaster.set(curCtrlPos, dir);
+            const hitTable = raycaster.intersectObject(boardScreen, false)[0];
+            if (hitTable && hitTable.uv) {
+              updateSliderByKey(st.activeSliderKey, hitTable.uv);
+            }
+          } else if (st.mode === 'blob') {
+            delta.subVectors(curCtrlPos, st.lastCtrlPos);
+            st.lastCtrlPos.copy(curCtrlPos);
+            applyAnchoredSlimePull(st.baseAnchorWorld, delta);
+          }
+        }
+
+        const isAnyBlobGrabbing = pointerState.mode === 'blob' || controllers.some((c) => c.mode === 'blob');
+        const arr = posAttr.array;
+        const activeRate = isAnyBlobGrabbing ? tableState.oozeSpeed * 0.15 : tableState.oozeSpeed;
+        const decay = Math.exp(-dt * activeRate);
+
+        for (let i = 0; i < vCount; i++) {
+          computeBaseVertex(i, t, tmpVec);
+          const idx = i * 3;
+          basePosCache[idx] = tmpVec.x;
+          basePosCache[idx + 1] = tmpVec.y;
+          basePosCache[idx + 2] = tmpVec.z;
+
+          slimeOffset[idx] *= decay;
+          slimeOffset[idx + 1] *= decay;
+          slimeOffset[idx + 2] *= decay;
+
+          arr[idx] = tmpVec.x + slimeOffset[idx];
+          arr[idx + 1] = tmpVec.y + slimeOffset[idx + 1];
+          arr[idx + 2] = tmpVec.z + slimeOffset[idx + 2];
+        }
+
+        posAttr.needsUpdate = true;
+        geo.computeVertexNormals();
+        if (!isAnyBlobGrabbing) blobMesh.rotation.y += dt * 0.08;
+        renderer.render(scene, camera);
+      }
+
+      window.addEventListener('resize', () => {
+        const w = Math.max(1, window.innerWidth);
+        const h = Math.max(1, window.innerHeight);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h);
+      });
+
+      renderer.setAnimationLoop(animate);
+    });
+  </script>
+</body>
+</html>
